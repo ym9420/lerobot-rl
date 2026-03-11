@@ -1,0 +1,20 @@
+{
+  "compute_environment": "LOCAL_MACHINE",
+  "distributed_type": "DEEPSPEED",
+  "deepspeed_config": {
+    "zero_optimization": {
+      "stage": 2,
+      "offload_optimizer": {
+        "device": "cpu",
+        "pin_memory": true
+      }
+    },
+    "train_micro_batch_size_per_gpu": 2,
+    "gradient_accumulation_steps": 1,
+    "bf16": {
+      "enabled": true
+    }
+  },
+  "mixed_precision": "bf16",
+  "num_processes": 1
+}
