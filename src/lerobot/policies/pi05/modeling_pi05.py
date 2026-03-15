@@ -1191,8 +1191,7 @@ class PI05Policy(PreTrainedPolicy):
         self.eval()
 
         # Prepare inputs
-        images, img_masks = self._preprocess_images(batch)
-        tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+        images, img_masks, tokens, masks = self._prepare_inputs(batch)
 
         # Sample actions using the model (no separate state needed for PI05)
         actions = self.model.sample_actions(images, img_masks, tokens, masks)
@@ -1203,21 +1202,94 @@ class PI05Policy(PreTrainedPolicy):
 
         return actions
 
+    def _prepare_inputs(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor], Tensor, Tensor]:
+        """Prepare image and language inputs for either supervised or RL-style updates."""
+        images, img_masks = self._preprocess_images(batch)
+        tokens = batch[f"{OBS_LANGUAGE_TOKENS}"]
+        masks = batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+        return images, img_masks, tokens, masks
+
+    def compute_action_losses(
+        self,
+        batch: dict[str, Tensor],
+        actions: Tensor,
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        truncate_action_dim: bool = True,
+    ) -> Tensor:
+        """Compute per-dimension flow-matching losses for externally provided actions."""
+        images, img_masks, tokens, masks = self._prepare_inputs(batch)
+        padded_actions = pad_vector(actions, self.config.max_action_dim)
+        losses = self.model.forward(images, img_masks, tokens, masks, padded_actions, noise=noise, time=time)
+
+        if truncate_action_dim:
+            original_action_dim = self.config.output_features[ACTION].shape[0]
+            losses = losses[:, :, :original_action_dim]
+
+        return losses
+
+    def compute_action_scores(
+        self,
+        batch: dict[str, Tensor],
+        actions: Tensor,
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        reduction: Literal["mean", "sum", "none"] = "mean",
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Score candidate action chunks for post-training.
+
+        Pi0.5 is a flow-matching policy and does not expose an exact autoregressive action logprob.
+        For RL/post-training we therefore use the negative flow-matching reconstruction loss as a
+        score surrogate. Higher is better.
+        """
+        losses = self.compute_action_losses(batch, actions, noise=noise, time=time, truncate_action_dim=True)
+        per_sample_loss = losses.mean(dim=(1, 2))
+        scores = -per_sample_loss
+
+        if reduction == "mean":
+            reduced_scores = scores.mean()
+        elif reduction == "sum":
+            reduced_scores = scores.sum()
+        elif reduction == "none":
+            reduced_scores = scores
+        else:
+            raise ValueError(f"Unsupported reduction: {reduction}")
+
+        metrics = {
+            "scores": scores.detach(),
+            "per_sample_loss": per_sample_loss.detach(),
+            "losses": losses.detach(),
+        }
+        return reduced_scores, metrics
+
+    @torch.no_grad()
+    def sample_action_chunk_with_score(
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        num_steps: int | None = None,
+        score_noise: Tensor | None = None,
+        score_time: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Sample an action chunk and return its score surrogate for RL/post-training."""
+        self.eval()
+        images, img_masks, tokens, masks = self._prepare_inputs(batch)
+        actions = self.model.sample_actions(images, img_masks, tokens, masks, noise=noise, num_steps=num_steps)
+        original_action_dim = self.config.output_features[ACTION].shape[0]
+        actions = actions[:, :, :original_action_dim]
+        scores, _ = self.compute_action_scores(
+            batch,
+            actions,
+            noise=score_noise,
+            time=score_time,
+            reduction="none",
+        )
+        return actions, scores
+
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training."""
-
-        # Prepare inputs
-        images, img_masks = self._preprocess_images(batch)
-        tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
-
         actions = self.prepare_action(batch)
-
-        # Compute loss (no separate state needed for PI05)
-        losses = self.model.forward(images, img_masks, tokens, masks, actions)
-
-        # Truncate losses to actual action dimensions
-        original_action_dim = self.config.output_features[ACTION].shape[0]
-        losses = losses[:, :, :original_action_dim]
+        losses = self.compute_action_losses(batch, actions, truncate_action_dim=True)
 
         loss = losses.mean()
 
